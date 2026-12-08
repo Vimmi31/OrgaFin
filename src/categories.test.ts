@@ -83,9 +83,11 @@ function loadAppScript() {
   vm.runInContext(match[1], sandbox);
   vm.runInContext(
     `globalThis.__api = {
-      normCustom, normCfg, isIncome, calc, clean, importData,
-      cleanLeisure, calcLeisure,
-      countCatUsage, reassignCatLines, parseVal, getCatList,
+      normCustom, normLazTags, normCfg, isIncome, catRole, calc, clean, importData,
+      cleanLeisure, calcLeisure, syncMainLazBudget,
+      projectMonths, monthDelta, cleanGoals, goalEta, buildExcelXml,
+      trimChartKeys, buildBudgetBars, buildCatSeries, buildPaidVsPending, buildInstallmentTimeline,
+      countCatUsage, reassignCatLines, parseVal, getCatList, getLazTags,
       setFilter: (f) => { mFilter = f; },
       setCatFilter: (c) => { mCat = c; },
       visible, today,
@@ -305,6 +307,268 @@ test('importData handles legacy backups without leisure and restores backups wit
   );
   const { S } = api.getState();
   assert.equal(S.leisure.rollover, false);
+  assert.equal(S.leisure.deductMain, true);
   assert.equal(S.leisure.months['2026-12'].budget, 350);
   assert.equal(S.leisure.months['2026-12'].entries.length, 1);
 });
+
+test('syncMainLazBudget creates, updates without duplicating, and removes auto line while preserving manual lines', () => {
+  const api = loadAppScript();
+  const state: any = {
+    months: {
+      '2026-12': {
+        lines: [
+          { id: 'in1', c: 'in', d: 'Salário', v: 3000, ok: true },
+          { id: 'man1', c: 'laz', d: 'Show avulso', v: 120, ok: false },
+        ],
+      },
+    },
+    leisure: {
+      rollover: true,
+      deductMain: true,
+      months: {
+        '2026-12': { budget: 400, entries: [{ id: 'e1', d: 'Cinema', v: 90, type: 'out', tag: 'cultura', date: '2026-12-03' }] },
+      },
+    },
+  };
+
+  api.syncMainLazBudget(state, '2026-12');
+  const auto1 = state.months['2026-12'].lines.filter((l: any) => l.lazAuto);
+  assert.equal(auto1.length, 1);
+  assert.equal(auto1[0].v, 400);
+  assert.equal(api.calc(state)['2026-12'].out, 520); // 120 manual + 400 verba (not +90 cinema)
+  assert.equal(api.calc(state)['2026-12'].sobra, 2480);
+
+  // Update budget in place (no duplicate)
+  state.leisure.months['2026-12'].budget = 550;
+  api.syncMainLazBudget(state, '2026-12');
+  const auto2 = state.months['2026-12'].lines.filter((l: any) => l.lazAuto);
+  assert.equal(auto2.length, 1);
+  assert.equal(auto2[0].v, 550);
+
+  // Turning deductMain off removes only the auto line
+  state.leisure.deductMain = false;
+  api.syncMainLazBudget(state, '2026-12');
+  assert.equal(state.months['2026-12'].lines.filter((l: any) => l.lazAuto).length, 0);
+  assert.equal(state.months['2026-12'].lines.some((l: any) => l.id === 'man1'), true);
+});
+
+test('catRole resolves base categories and custom category indicator roles', () => {
+  const api = loadAppScript();
+  const cfg = api.normCfg({
+    custom: [
+      { id: 'c_net', name: 'Internet', color: '#06B6D4', kind: 'out', role: 'fix' },
+      { id: 'c_card', name: 'Cartão', color: '#3B82F6', kind: 'out', role: 'debt' },
+      { id: 'c_inv', name: 'Tesouro', color: '#8B5CF6', kind: 'out', role: 'poup' },
+      { id: 'c_pet', name: 'Pet', color: '#F97316', kind: 'out' },
+      { id: 'c_free', name: 'Freela', color: '#10B981', kind: 'in', role: 'fix' },
+    ],
+  });
+  assert.equal(api.catRole('fix', cfg), 'fix');
+  assert.equal(api.catRole('debt', cfg), 'debt');
+  assert.equal(api.catRole('poup', cfg), 'poup');
+  assert.equal(api.catRole('laz', cfg), 'var');
+  assert.equal(api.catRole('c_net', cfg), 'fix');
+  assert.equal(api.catRole('c_card', cfg), 'debt');
+  assert.equal(api.catRole('c_inv', cfg), 'poup');
+  assert.equal(api.catRole('c_pet', cfg), 'var');
+  assert.equal(api.catRole('c_free', cfg), 'in');
+});
+
+test('calcLeisure inherits autoBudget while respecting explicit 0 overrides', () => {
+  const api = loadAppScript();
+  const state: any = {
+    months: { '2026-11': { lines: [] }, '2026-12': { lines: [] } },
+    leisure: {
+      rollover: false,
+      deductMain: true,
+      autoBudget: 400,
+      months: {
+        '2026-11': { entries: [{ id: 'e1', d: 'Café', v: 50, type: 'out', tag: 'comida', date: '2026-11-05' }] },
+        '2026-12': { budget: 0, entries: [] },
+      },
+    },
+  };
+  const L = api.calcLeisure(state, '2027-01');
+  assert.equal(L['2026-11'].budget, 400);
+  assert.equal(L['2026-11'].isAuto, true);
+  assert.equal(L['2026-11'].sobra, 350);
+  assert.equal(L['2026-12'].budget, 0);
+  assert.equal(L['2026-12'].isAuto, false);
+  assert.equal(L['2027-01'].budget, 400);
+  assert.equal(L['2027-01'].isAuto, true);
+});
+
+test('projectMonths simulates recurring lines, installment end limits, and autoBudget without mutating state', () => {
+  const api = loadAppScript();
+  const cfg = api.normCfg();
+  const state: any = {
+    months: {
+      '2026-12': {
+        lines: [
+          { id: '1', c: 'in', d: 'Salário', v: 3000, ok: true, rec: true, rid: 'r_sal', ix: 1 },
+          { id: '2', c: 'fix', d: 'Aluguel', v: 1000, ok: true, rec: true, rid: 'r_alu', ix: 1 },
+          { id: '3', c: 'debt', d: 'Celular', v: 500, ok: true, rec: true, rid: 'r_cel', ix: 2, n: 3 },
+          { id: '4', c: 'imp', d: 'Presente', v: 200, ok: true, rec: false },
+        ],
+      },
+    },
+    leisure: { rollover: true, deductMain: true, autoBudget: 300, months: {} },
+  };
+  const proj = api.projectMonths(state, cfg, '2026-12', 3);
+  assert.equal(proj.length, 3);
+  // 2026-12 sobra = 3000 - 1700 = 1300
+  // 2027-01: sal 3000 - (alu 1000 + cel 500 [3/3] + lazAuto 300) = +1200 -> sobra 2500
+  assert.equal(proj[0].k, '2027-01');
+  assert.equal(proj[0].out, 1800);
+  assert.equal(proj[0].net, 1200);
+  assert.equal(proj[0].sobra, 2500);
+  assert.equal(proj[0].ending.length, 1);
+  // 2027-02: cel ended! sal 3000 - (alu 1000 + lazAuto 300) = +1700 -> sobra 4200
+  assert.equal(proj[1].k, '2027-02');
+  assert.equal(proj[1].out, 1300);
+  assert.equal(proj[1].sobra, 4200);
+  // State was NOT mutated
+  assert.deepEqual(Object.keys(state.months), ['2026-12']);
+});
+
+test('monthDelta, cleanGoals, goalEta, and normLazTags behave as expected', () => {
+  const api = loadAppScript();
+  assert.equal(api.monthDelta(0, 0), null);
+  assert.equal(api.monthDelta(200, 0).isNew, true);
+  assert.equal(api.monthDelta(120, 100).pct, 20);
+  assert.equal(api.monthDelta(75, 100).pct, -25);
+
+  const goals = api.cleanGoals([
+    { id: 'g1', name: 'Viagem', target: 2000, saved: 500, monthly: 250, color: '#06B6D4' },
+    { id: 'bad', name: 'Zero', target: 0, saved: 10 },
+  ]);
+  assert.equal(goals.length, 1);
+  const eta = api.goalEta(goals[0], '2026-12');
+  assert.equal(eta.done, false);
+  assert.equal(eta.months, 6);
+  assert.match(eta.text, /~6 mês\(es\)/);
+
+  const tags = api.normLazTags([{ id: 'cafe', name: 'Café', color: '#F97316' }]);
+  assert.equal(tags.length, 2);
+  assert.ok(tags.some((t: any) => t.id === 'outros'));
+});
+
+test('buildExcelXml generates valid 4-sheet SpreadsheetML with XML escaping and numeric values', () => {
+  const api = loadAppScript();
+  const cfg = api.normCfg({ lazTags: [{ id: 'cafe', name: 'Café & Chá', color: '#F97316' }] });
+  const state: any = {
+    months: {
+      '2026-12': {
+        lines: [
+          { id: '1', c: 'in', d: 'Salário <Net>', v: 3500.5, ok: true, rec: true },
+          { id: '2', c: 'fix', d: 'Luz & Água', v: 180.25, ok: false, rec: true },
+        ],
+      },
+    },
+    leisure: {
+      rollover: true,
+      deductMain: true,
+      autoBudget: 300,
+      months: {
+        '2026-12': {
+          budget: 300,
+          entries: [{ id: 'l1', d: 'Cappuccino', v: 18.5, type: 'out', tag: 'cafe', date: '2026-12-08' }],
+        },
+      },
+    },
+    goals: [{ id: 'g1', name: 'Emergência', target: 10000, saved: 2500, monthly: 500, color: '#8B5CF6' }],
+  };
+  const xml: string = api.buildExcelXml(state, cfg);
+  assert.ok(xml.includes('ss:Name="Resumo Mensal"'));
+  assert.ok(xml.includes('ss:Name="Lançamentos"'));
+  assert.ok(xml.includes('ss:Name="Carteira de Lazer"'));
+  assert.ok(xml.includes('ss:Name="Metas e Reservas"'));
+  assert.ok(xml.includes('Salário &lt;Net&gt;'));
+  assert.ok(xml.includes('Luz &amp; Água'));
+  assert.ok(xml.includes('Café &amp; Chá'));
+  assert.ok(xml.includes('<Data ss:Type="Number">3500.5</Data>'));
+  assert.ok(xml.includes('<FreezePanes/>'));
+});
+
+test('trimChartKeys trims leading empty months while preserving minKeep and full range when disabled', () => {
+  const api = loadAppScript();
+  const keys = ['2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12'];
+  const has = (k: string) => k === '2026-11' || k === '2026-12';
+  assert.deepEqual([...api.trimChartKeys(keys, has, true, 2)], ['2026-11', '2026-12']);
+  assert.deepEqual([...api.trimChartKeys(keys, (k: string) => k === '2026-12', true, 2)], ['2026-11', '2026-12']);
+  assert.deepEqual([...api.trimChartKeys(keys, has, false, 2)], keys);
+  assert.deepEqual([...api.trimChartKeys(keys, () => false, true, 2)], keys);
+});
+
+test('buildBudgetBars and buildPaidVsPending compute statuses, paidOnly filtering, and splits', () => {
+  const api = loadAppScript();
+  const cfg = api.normCfg({ budgets: { fix: 1000, laz: 400, imp: 500 } });
+  const lines = [
+    { id: '1', c: 'fix', d: 'Aluguel', v: 1200, ok: true },
+    { id: '2', c: 'laz', d: 'Saída', v: 340, ok: false },
+    { id: '3', c: 'imp', d: 'Livro', v: 100, ok: true },
+    { id: '4', c: 'imp', d: 'Teclado', v: 150, ok: false },
+  ];
+  const allBars = api.buildBudgetBars(lines, cfg, false);
+  assert.equal(allBars[0].k, 'fix');
+  assert.equal(allBars[0].status, 'over');
+  assert.equal(allBars[0].diff, -200);
+  assert.equal(allBars[1].k, 'laz');
+  assert.equal(allBars[1].status, 'near');
+  assert.equal(allBars[2].k, 'imp');
+  assert.equal(allBars[2].status, 'ok');
+
+  const paidBars = api.buildBudgetBars(lines, cfg, true);
+  assert.equal(paidBars.find((x: any) => x.k === 'laz').spent, 0);
+  assert.equal(paidBars.find((x: any) => x.k === 'imp').spent, 100);
+
+  const pp = api.buildPaidVsPending(lines, cfg);
+  assert.equal(pp[0].k, 'laz'); // highest pending (340) first
+  assert.equal(pp[0].pctPaid, 0);
+  const imp = pp.find((x: any) => x.k === 'imp');
+  assert.equal(imp.paid, 100);
+  assert.equal(imp.pending, 150);
+  assert.equal(imp.pctPaid, 40);
+  const fix = pp.find((x: any) => x.k === 'fix');
+  assert.equal(fix.pctPaid, 100);
+});
+
+test('buildCatSeries computes monthly values and active-month average', () => {
+  const api = loadAppScript();
+  const state = {
+    months: {
+      '2026-10': { lines: [{ c: 'laz', v: 0, ok: true }] },
+      '2026-11': { lines: [{ c: 'laz', v: 300, ok: true }] },
+      '2026-12': { lines: [{ c: 'laz', v: 200, ok: true }, { c: 'laz', v: 100, ok: false }] },
+    },
+  };
+  const keys = ['2026-10', '2026-11', '2026-12'];
+  const all = api.buildCatSeries(state, 'laz', keys, false);
+  assert.equal(all.total, 600);
+  assert.equal(all.activeCount, 2);
+  assert.equal(all.avg, 300);
+
+  const paid = api.buildCatSeries(state, 'laz', keys, true);
+  assert.equal(paid.total, 500);
+  assert.equal(paid.avg, 250);
+});
+
+test('buildInstallmentTimeline tracks monthly burden, ending items, and relief', () => {
+  const api = loadAppScript();
+  const parcs = [
+    { d: 'Notebook', v: 400, rec: true, ix: 3, n: 4 }, // ends in +1 (2027-01)
+    { d: 'Curso', v: 200, rec: true, ix: 2, n: 2 },    // ends in +0 (2026-12)
+  ];
+  const tl = api.buildInstallmentTimeline(parcs, '2026-12', 12);
+  assert.equal(tl.length, 3); // 2026-12, 2027-01, 2027-02 (drop to 0)
+  assert.equal(tl[0].total, 600);
+  assert.deepEqual([...tl[0].ending], ['Curso']);
+  assert.equal(tl[1].total, 400);
+  assert.equal(tl[1].relief, 200);
+  assert.deepEqual([...tl[1].ending], ['Notebook']);
+  assert.equal(tl[2].total, 0);
+  assert.equal(tl[2].relief, 400);
+});
+
+
